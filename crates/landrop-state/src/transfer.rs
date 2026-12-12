@@ -38,7 +38,7 @@ pub struct Transfer {
     pub session_id: Option<Uuid>,
     pub peer_id: Uuid,
     pub peer_name: String,
-    pub paths: Vec<String>,
+    pub transfer_name: String,
     pub direction: TransferDirection,
     pub status: TransferStatus,
     pub progress: TransferProgress,
@@ -53,56 +53,44 @@ pub enum TransferDirection {
 }
 
 impl Transfer {
-    pub fn new_send(peer_id: Uuid, peer_name: String, paths: Vec<String>) -> Self {
+    pub fn queued(
+        id: Uuid,
+        peer_id: Uuid,
+        peer_name: String,
+        transfer_name: String,
+        direction: TransferDirection,
+        files_total: u32,
+        total_bytes: u64,
+    ) -> Self {
         Self {
-            id: Uuid::new_v4(),
+            id,
             session_id: None,
             peer_id,
             peer_name,
-            paths,
-            direction: TransferDirection::Send,
+            transfer_name,
+            direction,
             status: TransferStatus::Queued,
             progress: TransferProgress {
                 bytes_sent: 0,
-                total_bytes: 0,
+                total_bytes,
                 speed_bps: 0.0,
                 eta_secs: 0.0,
                 files_done: 0,
-                files_total: 0,
+                files_total,
             },
             started_at_ms: now_ms(),
             finished_at_ms: None,
         }
     }
 
-    pub fn new_receive(peer_id: Uuid, peer_name: String) -> Self {
-        Self {
-            id: Uuid::new_v4(),
-            session_id: None,
-            peer_id,
-            peer_name,
-            paths: vec![],
-            direction: TransferDirection::Receive,
-            status: TransferStatus::Connecting,
-            progress: TransferProgress {
-                bytes_sent: 0,
-                total_bytes: 0,
-                speed_bps: 0.0,
-                eta_secs: 0.0,
-                files_done: 0,
-                files_total: 0,
-            },
-            started_at_ms: now_ms(),
-            finished_at_ms: None,
+    pub fn finish(&mut self, status: TransferStatus) {
+        if status == TransferStatus::Completed {
+            self.progress.bytes_sent = self.progress.total_bytes;
+            self.progress.files_done = self.progress.files_total;
         }
-    }
-
-    pub fn finish(&mut self, success: bool, err: Option<String>) {
-        self.status = if success {
-            TransferStatus::Completed
-        } else {
-            TransferStatus::Failed(err.unwrap_or_default())
-        };
+        self.progress.speed_bps = 0.0;
+        self.progress.eta_secs = 0.0;
+        self.status = status;
         self.finished_at_ms = Some(now_ms());
     }
 }

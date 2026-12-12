@@ -1,13 +1,9 @@
 <script lang="ts">
-  import { transfers, type Transfer } from "../../lib/stores/transfers.svelte";
+  import { transfers, finished, statusLabels } from "../../lib/stores/transfers.svelte";
   import { formatSize } from "../../lib/utils/format";
 
   let collapsed = $state(true);
-  let history = $derived(
-    transfers.asList().filter(
-      (t) => t.status === "Completed" || t.status === "Failed" || t.status === "Canceled"
-    )
-  );
+  let history = $derived(transfers.asList().filter(finished).reverse());
 </script>
 
 <div class="history-panel glass-card">
@@ -25,10 +21,10 @@
         {#each history as t (t.id)}
           <div class="history-row" class:failed={t.status === "Failed"}>
             <span class="dir">{t.direction === "Send" ? "↑" : "↓"}</span>
-            <span class="name">{t.paths[0]?.split("/").pop() ?? "–"}</span>
+            <span class="name" title={t.name}>{t.name}</span>
             <span class="size">{formatSize(t.progress.totalBytes)}</span>
             <span class="peer">{t.peerName}</span>
-            <span class="st">{t.status}</span>
+            <span class="st" title={t.error}>{statusLabels[t.status]}</span>
           </div>
         {/each}
       {/if}
@@ -115,6 +111,13 @@
     white-space: nowrap;
     font-family: ui-monospace, monospace;
     font-size: 11px;
+  }
+
+  .peer {
+    max-width: 32%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .size, .peer, .st {

@@ -1,3 +1,5 @@
+use landrop_discovery::DiscoveredPeer;
+use landrop_security::TrustStore;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -15,6 +17,8 @@ pub struct TransferDto {
     pub id: String,
     pub peer_id: String,
     pub peer_name: String,
+    pub transfer_name: String,
+    pub error: Option<String>,
     pub direction: String,
     pub status: String,
     pub bytes_sent: u64,
@@ -40,4 +44,22 @@ pub struct PairingRequestDto {
     pub peer_name: String,
     pub peer_fingerprint: String,
     pub pin: String,
+}
+
+impl PeerDto {
+    pub fn from_peer(p: DiscoveredPeer, trust: &TrustStore) -> Self {
+        Self {
+            id: p.device_id.to_string(),
+            name: p.device_name,
+            os: "unknown".into(),
+            addr: p.addr.to_string(),
+            fingerprint: String::new(),
+            state: if trust.contains(p.device_id) {
+                "Paired"
+            } else {
+                "Discovered"
+            }
+            .into(),
+        }
+    }
 }

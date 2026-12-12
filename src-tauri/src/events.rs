@@ -10,3 +10,5 @@ pub const TRANSFER_PROGRESS: &str = "transfer://progress";
 pub const TRANSFER_FILE_COMPLETE: &str = "transfer://file-complete";
 pub const TRANSFER_COMPLETED: &str = "transfer://completed";
 pub const TRANSFER_FAILED: &str = "transfer://failed";
+pub const TRANSFER_INCOMING: &str = "transfer://incoming";
+pub const TRANSFER_CANCELLED: &str = "transfer://cancelled";

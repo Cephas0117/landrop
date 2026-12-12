@@ -1,44 +1,28 @@
-// Loopback test harness for integration tests
-// Provides a pair of connected TLS streams for testing sender/receiver
+// Transfer-level tests use bounded, full-duplex I/O with the production TLS
+// configuration. Engine-level tests exercise TCP listening and connection setup.
+use std::sync::Arc;
 
 use anyhow::Result;
-use landrop_security::DeviceIdentity;
-use tokio::net::{TcpListener, TcpStream};
+use landrop_security::{verifier::TofuVerifier, DeviceIdentity, TrustStore};
+use parking_lot::RwLock;
+use tokio::io::{duplex, DuplexStream};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 pub async fn make_tls_pair() -> Result<(
-    tokio_rustls::server::TlsStream<TcpStream>,
-    tokio_rustls::client::TlsStream<TcpStream>,
+    tokio_rustls::server::TlsStream<DuplexStream>,
+    tokio_rustls::client::TlsStream<DuplexStream>,
 )> {
-    let server_id = DeviceIdentity::generate()?;
-    let client_id = DeviceIdentity::generate()?;
-
-    let server_config = server_id.server_config()?;
-    let acceptor = TlsAcceptor::from(server_config);
-
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let addr = listener.local_addr()?;
-
-    let accept_handle = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.unwrap();
-        acceptor.accept(stream).await.unwrap()
-    });
-
-    let trust_store = Arc::new(parking_lot::RwLock::new(
-        landrop_security::TrustStore::default(),
-    ));
-    let verifier = landrop_security::verifier::TofuVerifier::new(trust_store);
-    let client_config = client_id.client_config(verifier)?;
-    let connector = TlsConnector::from(client_config);
-
-    let client_stream = TcpStream::connect(addr).await?;
-    let server_name = rustls::pki_types::ServerName::try_from("localhost")
-        .unwrap()
-        .to_owned();
-    let client_tls = connector.connect(server_name, client_stream).await?;
-    let server_tls = accept_handle.await?;
-
-    Ok((server_tls, client_tls))
+    let server = DeviceIdentity::generate()?;
+    let client = DeviceIdentity::generate()?;
+    let acceptor = TlsAcceptor::from(server.server_config()?);
+    let mut trust = TrustStore::default();
+    trust.add_peer(server.device_id, server.fingerprint.0)?;
+    let verifier = TofuVerifier::new(Arc::new(RwLock::new(trust)));
+    verifier.set_peer_id_hint(server.device_id);
+    let connector = TlsConnector::from(client.client_config(verifier)?);
+    let (server_io, client_io) = duplex(64 * 1024);
+    Ok(tokio::try_join!(
+        acceptor.accept(server_io),
+        connector.connect("localhost".try_into()?, client_io)
+    )?)
 }
-
-use std::sync::Arc;

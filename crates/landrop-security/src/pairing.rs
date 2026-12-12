@@ -81,7 +81,8 @@ mod tests {
     fn verify_wrong_pin() {
         let mgr = PairingManager::new();
         let peer_id = Uuid::new_v4();
-        mgr.create_request(peer_id, "fp".into());
-        assert!(!mgr.verify_pin(peer_id, "000000"));
+        let pin = mgr.create_request(peer_id, "fp".into());
+        let wrong = if pin == "000000" { "000001" } else { "000000" };
+        assert!(!mgr.verify_pin(peer_id, wrong));
     }
 }

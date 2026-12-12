@@ -1,5 +1,6 @@
 <script lang="ts">
-  import type { Transfer } from "../../lib/stores/transfers.svelte";
+  import { toasts } from "../../lib/stores/toast.svelte";
+  import { type Transfer, statusLabels } from "../../lib/stores/transfers.svelte";
   import ProgressBar from "../common/ProgressBar.svelte";
   import { formatSpeed, formatSize, formatEta } from "../../lib/utils/format";
   import { ipc } from "../../lib/ipc";
@@ -12,22 +13,17 @@
       : 0
   );
 
-  let active = $derived(
-    transfer.status === "Queued" ||
-    transfer.status === "Connecting" ||
-    transfer.status === "Transferring"
-  );
-
-  function statusLabel(s: string): string {
-    const map: Record<string, string> = {
-      Queued: "队列中", Connecting: "连接中", Transferring: "传输中",
-      Completed: "已完成", Failed: "失败", Canceled: "已取消",
-    };
-    return map[s] ?? s;
-  }
+  let cancelling = $state(false);
 
   async function cancel() {
-    await ipc.cancelTransfer(transfer.id);
+    if (cancelling) return;
+    cancelling = true;
+    try {
+      await ipc.cancelTransfer(transfer.id);
+    } catch (error) {
+      cancelling = false;
+      toasts.error("取消传输失败", String(error));
+    }
   }
 </script>
 
@@ -35,21 +31,15 @@
   <div class="header">
     <span class="direction">{transfer.direction === "Send" ? "↑" : "↓"}</span>
     <span class="peer">{transfer.peerName}</span>
-    <span class="status" class:active class:error={transfer.status === "Failed"}>
-      {statusLabel(transfer.status)}
+    <span class="status" class:error={transfer.status === "Failed"}>
+      {statusLabels[transfer.status]}
     </span>
-    {#if active}
-      <button class="cancel-btn" onclick={cancel} aria-label="取消传输">✕</button>
-    {/if}
+    <button class="cancel-btn" disabled={cancelling} onclick={cancel} aria-label="取消传输">✕</button>
   </div>
 
   <div class="files">
-    {#each transfer.paths.slice(0, 2) as path}
-      <span class="file-path">{path.split("/").pop() ?? path}</span>
-    {/each}
-    {#if transfer.paths.length > 2}
-      <span class="more">另 {transfer.paths.length - 2} 个文件</span>
-    {/if}
+    <span class="file-path" title={transfer.name}>{transfer.name}</span>
+    <span class="more">{transfer.progress.filesTotal} 个文件 · {formatSize(transfer.progress.totalBytes)}</span>
   </div>
 
   {#if transfer.status === "Transferring"}
@@ -99,12 +89,8 @@
 
   .status {
     font-size: 11px;
-    color: rgba(241, 245, 249, 0.4);
-    flex-shrink: 0;
-  }
-
-  .status.active {
     color: var(--accent);
+    flex-shrink: 0;
   }
 
   .status.error {

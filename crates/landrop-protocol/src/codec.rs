@@ -9,7 +9,7 @@ const HEADER_LEN: usize = 4; // u32 big-endian length prefix
 
 #[derive(Debug, Error)]
 pub enum CodecError {
-    #[error("frame too large: {0} bytes (max {MAX_FRAME_SIZE})")]
+    #[error("单次数据帧超出限制（{0} 字节，上限 {MAX_FRAME_SIZE} 字节），文件过多时请分批发送")]
     FrameTooLarge(usize),
     #[error("msgpack encode error: {0}")]
     Encode(#[from] rmp_serde::encode::Error),

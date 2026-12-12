@@ -1843,7 +1843,7 @@ dependencies = [
 
 [[package]]
 name = "landrop"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "directories",
@@ -1871,7 +1871,7 @@ dependencies = [
 
 [[package]]
 name = "landrop-core"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "futures",
@@ -1897,7 +1897,7 @@ dependencies = [
 
 [[package]]
 name = "landrop-discovery"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "dashmap",
@@ -1917,12 +1917,13 @@ dependencies = [
 
 [[package]]
 name = "landrop-fs"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "blake3",
  "landrop-protocol",
  "serde",
+ "tempfile",
  "thiserror 1.0.69",
  "tokio",
  "tracing",
@@ -1932,7 +1933,7 @@ dependencies = [
 
 [[package]]
 name = "landrop-platform"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "hostname",
@@ -1944,7 +1945,7 @@ dependencies = [
 
 [[package]]
 name = "landrop-protocol"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "bytes",
  "rmp-serde",
@@ -1957,7 +1958,7 @@ dependencies = [
 
 [[package]]
 name = "landrop-security"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "dashmap",
@@ -1980,14 +1981,17 @@ dependencies = [
 
 [[package]]
 name = "landrop-state"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
+ "anyhow",
  "dashmap",
+ "directories",
  "landrop-protocol",
  "once_cell",
  "parking_lot",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
  "uuid",
@@ -1995,7 +1999,7 @@ dependencies = [
 
 [[package]]
 name = "landrop-testkit"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "futures",
@@ -2017,7 +2021,7 @@ dependencies = [
 
 [[package]]
 name = "landrop-transfer"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "blake3",
@@ -2031,6 +2035,7 @@ dependencies = [
  "parking_lot",
  "rustls",
  "serde",
+ "tempfile",
  "thiserror 1.0.69",
  "tokio",
  "tokio-rustls",

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::net::IpAddr;
 
 use anyhow::Result;
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
@@ -8,19 +9,18 @@ use uuid::Uuid;
 use landrop_protocol::Capabilities;
 
 const SERVICE_TYPE: &str = "_lanfile._tcp.local.";
-const PORT: u16 = 7878;
 
 #[derive(Debug, Clone)]
 pub struct MdnsPeer {
     pub device_id: Uuid,
     pub device_name: String,
-    pub addr: std::net::IpAddr,
+    pub addr: IpAddr,
     pub port: u16,
 }
 
 pub enum MdnsEvent {
     Found(MdnsPeer),
-    Removed(String),
+    Removed(Uuid),
 }
 
 pub struct MdnsDiscovery {
@@ -28,75 +28,144 @@ pub struct MdnsDiscovery {
     service_name: String,
 }
 
+fn service_info(device_id: Uuid, device_name: &str, port: u16) -> Result<ServiceInfo> {
+    let instance_name = format!("landrop-{device_id}");
+    let mut properties = HashMap::new();
+    properties.insert("device_id".to_string(), device_id.to_string());
+    properties.insert("name".to_string(), device_name.to_string());
+    properties.insert(
+        "version".to_string(),
+        Capabilities::default().protocol_version.to_string(),
+    );
+
+    Ok(ServiceInfo::new(
+        SERVICE_TYPE,
+        &instance_name,
+        &format!("{instance_name}.local."),
+        (),
+        port,
+        Some(properties),
+    )?
+    .enable_addr_auto())
+}
+
+fn resolved_peer(info: &ServiceInfo, my_id: Uuid) -> Option<MdnsPeer> {
+    let props = info.get_properties();
+    let id = Uuid::parse_str(props.get("device_id")?.val_str()).ok()?;
+    if id == my_id || id.is_nil() || info.get_port() == 0 {
+        return None;
+    }
+    let name = props
+        .get("name")
+        .map(|p| p.val_str().to_string())
+        .unwrap_or_else(|| info.get_hostname().to_string());
+
+    // The transfer listener is IPv4 only. Prefer a normal LAN address to
+    // link-local addresses and never depend on HashSet iteration order.
+    let addr = info
+        .get_addresses()
+        .iter()
+        .filter_map(|addr| match addr {
+            IpAddr::V4(ip)
+                if !ip.is_unspecified()
+                    && !ip.is_loopback()
+                    && !ip.is_multicast()
+                    && !ip.is_broadcast() =>
+            {
+                Some(*ip)
+            }
+            _ => None,
+        })
+        .min_by_key(|ip| (ip.is_link_local(), *ip))?;
+    Some(MdnsPeer {
+        device_id: id,
+        device_name: name,
+        addr: IpAddr::V4(addr),
+        port: info.get_port(),
+    })
+}
+
 impl MdnsDiscovery {
-    pub fn new(device_id: Uuid, device_name: &str) -> Result<(Self, mpsc::UnboundedReceiver<MdnsEvent>)> {
-        let daemon = ServiceDaemon::new()?;
-        let instance_name = format!("landrop-{}", device_id);
-        let service_name = format!("{}.{}", instance_name, SERVICE_TYPE);
-
-        let mut properties = HashMap::new();
-        properties.insert("device_id".to_string(), device_id.to_string());
-        properties.insert("name".to_string(), device_name.to_string());
-        properties.insert("version".to_string(), Capabilities::default().protocol_version.to_string());
-
-        let my_service = ServiceInfo::new(
-            SERVICE_TYPE,
-            &instance_name,
-            &format!("{}.local.", hostname::get()?.to_string_lossy()),
-            (),
-            PORT,
-            Some(properties),
-        )?;
-
-        daemon.register(my_service)?;
-
-        let receiver = daemon.browse(SERVICE_TYPE)?;
+    pub fn new(
+        device_id: Uuid,
+        device_name: &str,
+        port: u16,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<MdnsEvent>)> {
+        let service = service_info(device_id, device_name, port)?;
+        let discovery = Self {
+            daemon: ServiceDaemon::new()?,
+            service_name: service.get_fullname().to_owned(),
+        };
+        discovery.daemon.register(service)?;
+        let receiver = discovery.daemon.browse(SERVICE_TYPE)?;
         let (tx, rx) = mpsc::unbounded_channel();
-        let my_id = device_id;
 
         tokio::spawn(async move {
-            loop {
-                match receiver.recv_async().await {
-                    Ok(event) => {
-                        let evt = match event {
-                            ServiceEvent::ServiceResolved(info) => {
-                                let props = info.get_properties();
-                                let id_str = props.get("device_id").map(|p| p.val_str()).unwrap_or("");
-                                let id = match Uuid::parse_str(id_str) {
-                                    Ok(id) if id != my_id => id,
-                                    _ => continue,
-                                };
-                                let name = props.get("name").map(|p| p.val_str().to_string())
-                                    .unwrap_or_else(|| info.get_hostname().to_string());
-                                let addr = match info.get_addresses().iter().next() {
-                                    Some(a) => *a,
-                                    None => continue,
-                                };
-                                MdnsEvent::Found(MdnsPeer {
-                                    device_id: id,
-                                    device_name: name,
-                                    addr,
-                                    port: info.get_port(),
-                                })
-                            }
-                            ServiceEvent::ServiceRemoved(_, fullname) => {
-                                MdnsEvent::Removed(fullname)
-                            }
-                            _ => continue,
+            let mut known = HashMap::new();
+            while let Ok(event) = receiver.recv_async().await {
+                let evt = match event {
+                    ServiceEvent::ServiceResolved(info) => {
+                        let Some(peer) = resolved_peer(&info, device_id) else {
+                            continue;
                         };
-                        if tx.send(evt).is_err() { break; }
+                        known.insert(info.get_fullname().to_ascii_lowercase(), peer.device_id);
+                        MdnsEvent::Found(peer)
                     }
-                    Err(_) => break,
+                    ServiceEvent::ServiceRemoved(_, fullname) => {
+                        let Some(id) = known.remove(&fullname.to_ascii_lowercase()) else {
+                            continue;
+                        };
+                        MdnsEvent::Removed(id)
+                    }
+                    _ => continue,
+                };
+                if tx.send(evt).is_err() {
+                    break;
                 }
             }
         });
 
-        Ok((Self { daemon, service_name }, rx))
+        Ok((discovery, rx))
+    }
+}
+
+impl Drop for MdnsDiscovery {
+    fn drop(&mut self) {
+        let _ = self.daemon.unregister(&self.service_name);
+        let _ = self.daemon.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn advertises_actual_port_and_auto_addresses() {
+        let service = service_info(Uuid::new_v4(), "Mac", 23456).unwrap();
+        assert_eq!(service.get_port(), 23456);
+        assert!(service.is_addr_auto());
     }
 
-    pub fn shutdown(self) -> Result<()> {
-        self.daemon.unregister(&self.service_name)?;
-        self.daemon.shutdown()?;
-        Ok(())
+    #[test]
+    fn ignores_self_and_selects_usable_ipv4() {
+        let id = Uuid::new_v4();
+        let properties = [("device_id".to_string(), id.to_string())]
+            .into_iter()
+            .collect::<HashMap<_, _>>();
+        let info = ServiceInfo::new(
+            SERVICE_TYPE,
+            "lan",
+            "lan.local.",
+            "fe80::2,169.254.0.2,127.0.0.1,192.168.1.5",
+            12345,
+            Some(properties),
+        )
+        .unwrap();
+        assert!(resolved_peer(&info, id).is_none());
+        let peer = resolved_peer(&info, Uuid::new_v4()).unwrap();
+        assert_eq!(peer.device_id, id);
+        assert_eq!(peer.addr.to_string(), "192.168.1.5");
+        assert_eq!(peer.port, 12345);
     }
 }

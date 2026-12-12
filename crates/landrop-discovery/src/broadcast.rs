@@ -1,5 +1,4 @@
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::sync::Arc;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -7,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 const BROADCAST_PORT: u16 = 7777;
@@ -36,12 +36,43 @@ pub struct BroadcastPeer {
     pub tcp_port: u16,
 }
 
-#[allow(dead_code)]
 pub struct BroadcastDiscovery {
-    socket: Arc<UdpSocket>,
-    device_id: Uuid,
-    device_name: String,
-    tcp_port: u16,
+    worker: JoinHandle<()>,
+}
+
+impl Drop for BroadcastDiscovery {
+    fn drop(&mut self) {
+        self.worker.abort();
+    }
+}
+
+fn decode_peer(data: &[u8], addr: IpAddr, my_id: Uuid) -> Option<(BroadcastPeer, bool)> {
+    let (device_id, device_name, tcp_port, needs_reply) =
+        match rmp_serde::from_slice::<BroadcastMessage>(data).ok()? {
+            BroadcastMessage::Discover {
+                device_id,
+                device_name,
+                tcp_port,
+            } => (device_id, device_name, tcp_port, true),
+            BroadcastMessage::Here {
+                device_id,
+                device_name,
+                tcp_port,
+                ..
+            } => (device_id, device_name, tcp_port, false),
+        };
+    if device_id == my_id || device_id.is_nil() || tcp_port == 0 {
+        return None;
+    }
+    Some((
+        BroadcastPeer {
+            device_id,
+            device_name,
+            addr,
+            tcp_port,
+        },
+        needs_reply,
+    ))
 }
 
 impl BroadcastDiscovery {
@@ -58,86 +89,82 @@ impl BroadcastDiscovery {
         std_sock.set_nonblocking(true)?;
         std_sock.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, BROADCAST_PORT)).into())?;
 
-        let socket = Arc::new(UdpSocket::from_std(std_sock.into())?);
+        let socket = UdpSocket::from_std(std_sock.into())?;
         let (tx, rx) = mpsc::unbounded_channel();
+        let probe = rmp_serde::to_vec(&BroadcastMessage::Discover {
+            device_id,
+            device_name: device_name.clone(),
+            tcp_port,
+        })?;
+        let reply = rmp_serde::to_vec(&BroadcastMessage::Here {
+            device_id,
+            device_name,
+            tcp_port,
+            version: landrop_protocol::Capabilities::default().protocol_version,
+        })?;
 
-        let recv_socket = socket.clone();
-        let my_id = device_id;
-        let my_name = device_name.clone();
-        let my_port = tcp_port;
-        let tx_clone = tx.clone();
-        let send_socket = socket.clone();
-
-        // Listener task
-        tokio::spawn(async move {
+        let worker = tokio::spawn(async move {
             let mut buf = vec![0u8; 4096];
-            loop {
-                let Ok((len, src)) = recv_socket.recv_from(&mut buf).await else { break };
-                let Ok(msg) = rmp_serde::from_slice::<BroadcastMessage>(&buf[..len]) else { continue };
-
-                match msg {
-                    BroadcastMessage::Discover { device_id, device_name, tcp_port }
-                        if device_id != my_id =>
-                    {
-                        // Register the sender directly — don't rely on our reply
-                        // making it back (e.g. the sender's firewall may accept
-                        // its own outbound broadcasts but drop our unsolicited
-                        // unicast reply).
-                        let peer = BroadcastPeer {
-                            device_id,
-                            device_name,
-                            addr: src.ip(),
-                            tcp_port,
-                        };
-                        let _ = tx_clone.send(peer);
-
-                        let here = BroadcastMessage::Here {
-                            device_id: my_id,
-                            device_name: my_name.clone(),
-                            tcp_port: my_port,
-                            version: 1,
-                        };
-                        if let Ok(data) = rmp_serde::to_vec(&here) {
-                            let _ = send_socket.send_to(&data, src).await;
-                        }
-                    }
-                    BroadcastMessage::Here { device_id, device_name, tcp_port, .. }
-                        if device_id != my_id =>
-                    {
-                        let peer = BroadcastPeer {
-                            device_id,
-                            device_name,
-                            addr: src.ip(),
-                            tcp_port,
-                        };
-                        let _ = tx_clone.send(peer);
-                    }
-                    _ => {}
-                }
-            }
-        });
-
-        // Periodic DISCOVER announcer
-        let probe_socket = socket.clone();
-        let announce_id = device_id;
-        let announce_name = device_name.clone();
-        let announce_port = tcp_port;
-        tokio::spawn(async move {
             let mut interval = tokio::time::interval(ANNOUNCE_INTERVAL);
             loop {
-                interval.tick().await;
-                let msg = BroadcastMessage::Discover {
-                    device_id: announce_id,
-                    device_name: announce_name.clone(),
-                    tcp_port: announce_port,
+                let packet = tokio::select! {
+                    _ = interval.tick() => {
+                        let _ = socket.send_to(&probe, (BROADCAST_ADDR, BROADCAST_PORT)).await;
+                        continue;
+                    }
+                    packet = socket.recv_from(&mut buf) => packet,
                 };
-                if let Ok(data) = rmp_serde::to_vec(&msg) {
-                    let target = SocketAddr::V4(SocketAddrV4::new(BROADCAST_ADDR, BROADCAST_PORT));
-                    let _ = probe_socket.send_to(&data, target).await;
+                let (len, src) = match packet {
+                    Ok(packet) => packet,
+                    Err(err) => {
+                        // Transient UDP errors can occur when an earlier reply was blocked.
+                        tracing::warn!("UDP discovery receive failed: {err}");
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        continue;
+                    }
+                };
+                let Some((peer, needs_reply)) = decode_peer(&buf[..len], src.ip(), device_id)
+                else {
+                    continue;
+                };
+                // Register incoming Discover packets even if the reply cannot get through.
+                if tx.send(peer).is_err() {
+                    break;
+                }
+                if needs_reply {
+                    let _ = socket.send_to(&reply, src).await;
                 }
             }
         });
+        Ok((Self { worker }, rx))
+    }
+}
 
-        Ok((Self { socket, device_id, device_name, tcp_port }, rx))
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registers_one_way_discovery_using_source_ip_and_advertised_tcp_port() {
+        let me = Uuid::new_v4();
+        let remote = Uuid::new_v4();
+        let addr = IpAddr::from([192, 168, 1, 2]);
+        let probe = |device_id, tcp_port| {
+            rmp_serde::to_vec(&BroadcastMessage::Discover {
+                device_id,
+                device_name: "PC".into(),
+                tcp_port,
+            })
+            .unwrap()
+        };
+        let (peer, reply) = decode_peer(&probe(remote, 9123), addr, me).unwrap();
+        assert!(reply);
+        assert_eq!(
+            (peer.device_id, peer.addr, peer.tcp_port),
+            (remote, addr, 9123)
+        );
+        assert!(decode_peer(&probe(me, 9123), addr, me).is_none());
+        assert!(decode_peer(&probe(remote, 0), addr, me).is_none());
+        assert!(decode_peer(b"invalid", addr, me).is_none());
     }
 }

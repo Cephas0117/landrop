@@ -8,20 +8,21 @@ use landrop_protocol::{
     codec::FrameCodec, ChunkAck, DoneAck, FileDecision, Manifest, TransferStats, WireMessage,
 };
 use landrop_state::transfer::TransferProgress;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
+use tokio_rustls::server::TlsStream;
 use tokio_util::codec::Framed;
 use uuid::Uuid;
 
 use crate::{ewma::EwmaTracker, read_message, send_message};
 
 const ACK_EVERY: u32 = 4;
-type ServerFramed = Framed<tokio_rustls::server::TlsStream<tokio::net::TcpStream>, FrameCodec>;
 
 pub struct Receiver;
 
 impl Receiver {
-    pub async fn run(
-        stream: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+    pub async fn run<T: AsyncRead + AsyncWrite + Unpin>(
+        stream: TlsStream<T>,
         receive_dir: PathBuf,
         _transfer_id: Uuid,
         progress_tx: mpsc::Sender<TransferProgress>,
@@ -34,8 +35,8 @@ impl Receiver {
         Self::transfer(framed, manifest, receive_dir, progress_tx).await
     }
 
-    pub async fn run_from_manifest(
-        framed: ServerFramed,
+    pub async fn run_from_manifest<T: AsyncRead + AsyncWrite + Unpin>(
+        framed: Framed<TlsStream<T>, FrameCodec>,
         manifest: Manifest,
         receive_dir: PathBuf,
         progress_tx: mpsc::Sender<TransferProgress>,
@@ -43,8 +44,8 @@ impl Receiver {
         Self::transfer(framed, manifest, receive_dir, progress_tx).await
     }
 
-    async fn transfer(
-        mut framed: ServerFramed,
+    async fn transfer<T: AsyncRead + AsyncWrite + Unpin>(
+        mut framed: Framed<TlsStream<T>, FrameCodec>,
         manifest: Manifest,
         receive_dir: PathBuf,
         progress_tx: mpsc::Sender<TransferProgress>,
@@ -53,7 +54,21 @@ impl Receiver {
         let total_bytes = manifest.total_bytes;
         let files_total = manifest.files.iter().filter(|f| !f.is_dir).count() as u32;
         let mut writer = FileWriter::new(receive_dir);
-        let manifest_ack = writer.prepare_manifest(&manifest).await?;
+        let manifest_ack = match writer.prepare_manifest(&manifest).await {
+            Ok(ack) => ack,
+            Err(error) => {
+                // Give the sender a clear reason without disclosing local paths.
+                let _ = send_message(
+                    &mut framed,
+                    WireMessage::Reject {
+                        session_id,
+                        reason: "无法准备接收目录，请检查文件名、保存路径和写入权限".into(),
+                    },
+                )
+                .await;
+                return Err(error);
+            }
+        };
         let mut bytes_received = 0u64;
         let mut completed = HashSet::new();
         for (entry, ack) in manifest.files.iter().zip(&manifest_ack.files) {
@@ -88,12 +103,15 @@ impl Receiver {
                         *current == chunk.file_id && chunk.seq == next_seq,
                         "chunk sequence mismatch"
                     );
+                    ensure!(
+                        chunk.eof == chunk.data.is_empty(),
+                        "invalid empty or EOF chunk"
+                    );
                     let written = writer
                         .write_chunk_at(chunk.file_id, chunk.offset, &chunk.data)
                         .await?;
                     bytes_received += chunk.data.len() as u64;
                     if chunk.eof {
-                        ensure!(chunk.data.is_empty(), "EOF chunk contains data");
                         writer.finalize_file(chunk.file_id).await?;
                         completed.insert(chunk.file_id);
                         active_file = None;
@@ -114,18 +132,20 @@ impl Receiver {
                         .await?;
                     }
                     let speed = ewma.update(bytes_received);
-                    let _ = progress_tx.try_send(TransferProgress {
-                        bytes_sent: bytes_received,
-                        total_bytes,
-                        speed_bps: speed,
-                        eta_secs: if speed > 0.0 {
-                            total_bytes.saturating_sub(bytes_received) as f64 / speed
-                        } else {
-                            0.0
-                        },
-                        files_done: completed.len() as u32,
-                        files_total,
-                    });
+                    if progress_tx.capacity() > 1 {
+                        let _ = progress_tx.try_send(TransferProgress {
+                            bytes_sent: bytes_received,
+                            total_bytes,
+                            speed_bps: speed,
+                            eta_secs: if speed > 0.0 {
+                                total_bytes.saturating_sub(bytes_received) as f64 / speed
+                            } else {
+                                0.0
+                            },
+                            files_done: completed.len() as u32,
+                            files_total,
+                        });
+                    }
                 }
                 WireMessage::Done(done) => {
                     ensure!(done.session_id == session_id, "Done session mismatch");
@@ -150,19 +170,17 @@ impl Receiver {
                         }),
                     )
                     .await?;
-                    let _ = progress_tx
-                        .send(TransferProgress {
-                            bytes_sent: total_bytes,
-                            total_bytes,
-                            speed_bps: 0.0,
-                            eta_secs: 0.0,
-                            files_done: files_total,
-                            files_total,
-                        })
-                        .await;
+                    let _ = progress_tx.try_send(TransferProgress {
+                        bytes_sent: total_bytes,
+                        total_bytes,
+                        speed_bps: 0.0,
+                        eta_secs: 0.0,
+                        files_done: files_total,
+                        files_total,
+                    });
                     return Ok(manifest);
                 }
-                other => anyhow::bail!("unexpected during transfer: {other:?}"),
+                _ => anyhow::bail!("unexpected during transfer"),
             }
         }
     }
