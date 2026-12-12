@@ -20,40 +20,6 @@ pub async fn check_firewall(port: u16) -> Result<FirewallStatus> {
     Ok(FirewallStatus::Unknown)
 }
 
-/// Ensure inbound rules exist for LANDrop ports.
-/// Safe to call repeatedly — netsh silently skips duplicate rules.
-pub fn ensure_windows_firewall_rules() {
-    #[cfg(target_os = "windows")]
-    {
-        let rules = [
-            (
-                "LANDrop Discovery (UDP)",
-                "protocol=UDP",
-                "7777",
-            ),
-            (
-                "LANDrop Transfer (TCP)",
-                "protocol=TCP",
-                "7878",
-            ),
-        ];
-        for (name, proto, port) in rules {
-            let _ = std::process::Command::new("netsh")
-                .args([
-                    "advfirewall", "firewall", "add", "rule",
-                    &format!("name={name}"),
-                    "dir=in",
-                    "action=allow",
-                    proto,
-                    &format!("localport={port}"),
-                    "enable=yes",
-                    "profile=any",
-                ])
-                .output();
-        }
-    }
-}
-
 #[cfg(target_os = "macos")]
 async fn check_macos(_port: u16) -> Result<FirewallStatus> {
     use tokio::net::TcpListener;

@@ -12,9 +12,9 @@
   let pairing = $state(false);
 
   function osIcon(os: string): string {
-    if (os.toLowerCase().includes("win")) return "🪟";
+    if (os.toLowerCase().startsWith("win")) return "🪟";
     if (os.toLowerCase().includes("mac") || os.toLowerCase().includes("darwin")) return "🍎";
-    return "🐧";
+    return os.toLowerCase().includes("linux") ? "🐧" : "💻";
   }
 
   function stateLabel(state: string): string {

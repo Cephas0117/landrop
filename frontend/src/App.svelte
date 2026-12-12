@@ -1,13 +1,14 @@
 <script lang="ts">
   import { onMount, onDestroy } from "svelte";
   import { open } from "@tauri-apps/plugin-dialog";
-  import { ipc, type AppInfo } from "./lib/ipc";
+  import { ipc, type AppInfo, type PairingRequest, type PairingOutgoing as Outgoing } from "./lib/ipc";
   import { devices, type Peer } from "./lib/stores/devices.svelte";
   import { transfers } from "./lib/stores/transfers.svelte";
   import { toasts } from "./lib/stores/toast.svelte";
 
   import Radar from "./components/discovery/Radar.svelte";
   import DeviceCard from "./components/discovery/DeviceCard.svelte";
+  import IncomingTransfer from "./components/transfer/IncomingTransfer.svelte";
   import TransferList from "./components/transfer/TransferList.svelte";
   import HistoryPanel from "./components/transfer/HistoryPanel.svelte";
   import DragDropZone from "./components/transfer/DragDropZone.svelte";
@@ -16,109 +17,165 @@
   import ToastStack from "./components/common/ToastStack.svelte";
 
   let appInfo = $state<AppInfo | null>(null);
-  let selectedPeer = $state<Peer | null>(null);
+  let startupError = $state("");
+  let requests = $state<PairingRequest[]>([]);
+  let outgoing = $state<Outgoing | null>(null);
+  let hiddenPair = $state("");
+  let selectedId = $state<string | null>(null);
+  let selectedPeer = $derived(selectedId ? devices.peers.get(selectedId) ?? null : null);
+  let manualAddress = $state("");
+  let probing = $state(false);
+  let sending = $state(false);
   let peerList = $derived(devices.asList());
   let booting = $state(true);
   let showSettings = $state(false);
 
   const unlisteners: Array<() => void> = [];
+  let disposed = false;
+
+  async function register(subscription: Promise<() => void>) {
+    const stop = await subscription;
+    if (disposed) stop();
+    else unlisteners.push(stop);
+  }
+
+  async function startServices() {
+    booting = true;
+    startupError = "";
+    try {
+      appInfo = await ipc.appBootstrap();
+      try {
+        transfers.restore(await ipc.listTransferHistory());
+      } catch (error) {
+        toasts.warn("读取传输记录失败", String(error));
+      }
+      try {
+        await ipc.discoveryStart();
+        toasts.success("LANDrop 已就绪", appInfo.device_name);
+      } catch (error) {
+        toasts.warn("自动发现不可用，请手动添加设备", String(error));
+      }
+      for (const peer of await ipc.listPeers()) devices.addOrUpdate(peer);
+    } catch (error) {
+      startupError = String(error);
+    } finally {
+      booting = false;
+    }
+  }
 
   onMount(async () => {
     try {
-      unlisteners.push(
-        await ipc.listenPeerUpsert((peer) => {
+      await Promise.all([
+        ipc.listenPairingRequest((data) => requests.push(data)),
+        ipc.listenPairingOutgoing((data) => outgoing = data),
+        ipc.listenPairingResolved(({ session_id, accepted }) => {
+          const peer = outgoing?.session_id === session_id
+            ? outgoing : requests.find((r) => r.session_id === session_id);
+          if (outgoing?.session_id === session_id) outgoing = null;
+          requests = requests.filter((r) => r.session_id !== session_id);
+          if (!peer) return;
+          if (accepted) toasts.success("配对成功", peer.peer_name);
+          else toasts.warn("配对未完成", "请求已被拒绝、过期或连接中断");
+        }),
+        ipc.listenPeerUpsert((peer) => {
           const isNew = !devices.peers.has(peer.id);
           devices.addOrUpdate(peer);
           if (isNew) toasts.info(`发现 ${peer.name}`, peer.addr);
         }),
-        await ipc.listenPeerExpired((id) => {
+        ipc.listenPeerExpired((id) => {
           const peer = devices.peers.get(id);
           if (peer) toasts.warn(`${peer.name} 已离线`);
           devices.remove(id);
+          if (selectedId === id) selectedId = null;
         }),
-        await ipc.listenTransferQueued((data) => {
-          transfers.start({
-            id: data.transfer_id,
-            peerId: data.peer_id,
-            peerName: data.peer_name,
-            direction: data.direction === "Send" ? "Send" : "Receive",
-            status: "Queued",
-            progress: {
-              bytesSent: 0,
-              totalBytes: data.total_bytes,
-              speedBps: 0,
-              etaSecs: 0,
-              filesDone: 0,
-              filesTotal: data.files_total,
-            },
-            paths: [],
-          });
-          if (data.direction === "Receive") {
-            toasts.info(`正在接收来自 ${data.peer_name} 的文件`);
+        ipc.listenIncoming((data) => transfers.start(data)),
+        ipc.listenTransferQueued((data) => {
+          transfers.start(data, data.direction === "Receive" ? appInfo?.receive_dir : undefined);
+          const action = data.direction === "Send"
+            ? `等待 ${data.peer_name} 确认接收`
+            : `正在接收来自 ${data.peer_name} 的文件`;
+          toasts.info(action, data.transfer_name);
+        }),
+        ipc.listenProgress((data) => transfers.updateProgress(data)),
+        ipc.listenCompleted((id) => {
+          if (transfers.finish(id, "Completed")) {
+            const t = transfers.map.get(id);
+            if (t?.directory) toasts.success("文件已接收", `保存到 ${t.directory}`);
+            else toasts.success("传输完成", t?.name);
           }
         }),
-        await ipc.listenProgress((data) => {
-          transfers.updateProgress(data.transfer_id, {
-            bytesSent: data.bytes_sent,
-            totalBytes: data.total_bytes,
-            speedBps: data.speed_bps,
-            etaSecs: data.eta_secs,
-            filesDone: data.files_done,
-            filesTotal: data.files_total,
-          });
+        ipc.listenCancelled((id) => {
+          if (transfers.finish(id, "Canceled")) {
+            toasts.info("传输已取消", transfers.map.get(id)?.name);
+          }
         }),
-        await ipc.listenCompleted((id) => {
-          const t = transfers.map.get(id);
-          transfers.updateStatus(id, "Completed");
-          toasts.success("传输完成", t?.peerName);
+        ipc.listenFailed(({ transfer_id, error }) => {
+          if (transfers.finish(transfer_id, "Failed", error)) {
+            toasts.error("传输失败", error);
+          }
         }),
-        await ipc.listenFailed(({ transfer_id, error }) => {
-          const t = transfers.map.get(transfer_id);
-          transfers.updateStatus(transfer_id, "Failed", error);
-          toasts.error("传输失败", t ? `${t.peerName}：${error}` : error);
-        })
-      );
+      ].map(register));
+      if (disposed) return;
 
-      appInfo = await ipc.appBootstrap();
-      await ipc.discoveryStart();
-      const peers = await ipc.listPeers();
-      for (const p of peers) devices.addOrUpdate(p);
-      toasts.success("LANDrop 已就绪", appInfo.device_name);
-      toasts.info("正在扫描附近设备…");
+      await startServices();
     } catch (e) {
-      toasts.error("启动失败", String(e));
-    } finally {
+      startupError = String(e);
       booting = false;
     }
   });
 
-  onDestroy(async () => {
+  onDestroy(() => {
+    disposed = true;
     for (const fn of unlisteners) fn();
-    await ipc.discoveryStop();
+    void ipc.discoveryStop().catch(console.error);
   });
 
   function selectPeer(peer: Peer) {
-    selectedPeer = selectedPeer?.id === peer.id ? null : peer;
+    selectedId = selectedId === peer.id ? null : peer.id;
   }
 
-  async function sendFiles() {
-    if (!selectedPeer) return;
+  async function addPeer(event: SubmitEvent) {
+    event.preventDefault();
+    const addr = manualAddress.trim();
+    if (!addr || probing) return;
+    probing = true;
     try {
-      const result = await open({ multiple: true, directory: false });
+      const peer = await ipc.probeManualPeer(addr);
+      devices.addOrUpdate(peer);
+      selectedId = peer.id;
+      manualAddress = "";
+    } catch (error) {
+      toasts.error("添加设备失败", String(error));
+    } finally {
+      probing = false;
+    }
+  }
+
+  async function sendFiles(directory: boolean) {
+    if (selectedPeer?.state !== "Paired" || sending) return;
+    const target = selectedPeer;
+    sending = true;
+    try {
+      const result = await open({ multiple: true, directory });
       if (!result) return;
       const paths = Array.isArray(result) ? result : [result];
       if (paths.length === 0) return;
-      await ipc.queueSend(selectedPeer.id, paths);
-      toasts.info(`正在发送 ${paths.length} 个文件至 ${selectedPeer.name}`);
+      if (selectedPeer?.id !== target.id || selectedPeer.state !== "Paired") {
+        toasts.warn("目标设备已变更，请重新选择设备");
+        return;
+      }
+      await ipc.queueSend(target.id, paths);
     } catch (e) {
       toasts.error("发送失败", String(e));
+    } finally {
+      sending = false;
     }
   }
 
   async function changeReceiveDir() {
-    const result = await open({ directory: true, multiple: false });
-    if (!result || Array.isArray(result)) return;
     try {
+      const result = await open({ directory: true, multiple: false });
+      if (!result || Array.isArray(result)) return;
       await ipc.setReceiveDir(result);
       if (appInfo) appInfo = { ...appInfo, receive_dir: result };
       toasts.success("接收目录已更新");
@@ -180,6 +237,21 @@
 
     <Radar onSelect={selectPeer} />
 
+    <form class="add-peer" onsubmit={addPeer}>
+      <input
+        type="text"
+        aria-label="设备 IP 地址"
+        placeholder="IP 地址或 IP:端口"
+        bind:value={manualAddress}
+        disabled={probing || !!startupError}
+        spellcheck="false"
+        required
+      />
+      <button class="send-btn" disabled={probing || !!startupError || !manualAddress.trim()}>
+        {probing ? "连接中…" : "添加设备"}
+      </button>
+    </form>
+
     <div class="device-list">
       {#if peerList.length === 0}
         <div class="empty-state">
@@ -190,7 +262,6 @@
             <li>在对方设备上打开 LANDrop</li>
             <li>设备将自动出现在这里</li>
           </ol>
-          <p class="empty-tip">提示：也可通过 IP 地址手动添加设备。</p>
         </div>
       {:else}
         {#each peerList as peer (peer.id)}
@@ -209,20 +280,27 @@
     <header class="panel-header">
       <span class="panel-title">传输</span>
       <div class="header-right">
-        {#if selectedPeer}
-          <span class="selected-hint">
+        {#if selectedPeer?.state === "Paired"}
+          <span class="selected-hint" title={selectedPeer.name}>
             发送至 <strong>{selectedPeer.name}</strong>
           </span>
-          <button class="send-btn" onclick={sendFiles}>
-            <span aria-hidden="true">📤</span> 发送文件
-          </button>
+          <button class="send-btn" disabled={sending} onclick={() => sendFiles(false)}>发送文件</button>
+          <button class="send-btn" disabled={sending} onclick={() => sendFiles(true)}>发送文件夹</button>
+        {:else if selectedPeer}
+          <span class="selected-hint">请先点击左侧设备的「配对」按钮</span>
         {:else}
           <span class="selected-hint muted">请先选择设备</span>
         {/if}
       </div>
     </header>
 
-    {#if !selectedPeer && transfers.asList().length === 0}
+    {#if startupError}
+      <div class="empty-state center" role="alert">
+        <p class="empty-title">启动失败</p>
+        <p>{startupError}</p>
+        <button class="send-btn" onclick={() => window.location.reload()}>重新启动</button>
+      </div>
+    {:else if !selectedPeer && transfers.asList().length === 0}
       <div class="empty-state center">
         <div class="empty-icon large">💻</div>
         <p class="empty-title">准备就绪</p>
@@ -233,15 +311,21 @@
         </ol>
       </div>
     {:else}
-      <TransferList peerSelected={!!selectedPeer} />
+      <TransferList peerSelected={selectedPeer?.state === "Paired"} />
       <HistoryPanel />
     {/if}
   </main>
 
   <!-- Global overlays -->
   <DragDropZone {selectedPeer} />
-  <PinOverlay />
-  <PairingOutgoing />
+  <IncomingTransfer directory={appInfo?.receive_dir} />
+  {#if requests.length}
+    {#key requests[0].session_id}
+      <PinOverlay request={requests[0]} />
+    {/key}
+  {:else if outgoing && hiddenPair !== outgoing.session_id}
+    <PairingOutgoing {outgoing} hide={() => hiddenPair = outgoing?.session_id ?? ""} />
+  {/if}
 </div>
 
 <!-- Toast notifications -->
@@ -514,10 +598,26 @@
     margin-bottom: 2px;
   }
 
-  .empty-tip {
-    font-size: 11px;
-    color: rgba(99, 102, 241, 0.5);
-    margin: 4px 0 0;
+  .add-peer {
+    display: flex;
+    gap: 8px;
+    padding: 8px 12px;
+  }
+
+  .add-peer input {
+    flex: 1;
+    min-width: 0;
+    padding: 6px 10px;
+    color: inherit;
+    border: 1px solid var(--glass-border);
+    border-radius: var(--radius-sm);
+    background: var(--glass-bg);
+    font-size: 12px;
+  }
+
+  .send-btn:disabled {
+    opacity: 0.5;
+    cursor: default;
   }
 
   /* Panel right */

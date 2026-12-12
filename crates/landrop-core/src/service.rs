@@ -25,19 +25,23 @@ pub struct ServiceContainer {
 impl ServiceContainer {
     pub async fn init(device_name: String, receive_dir: PathBuf) -> Result<Arc<Self>> {
         let identity = Arc::new(DeviceIdentity::load_or_create()?);
-        let trust_store = Arc::new(RwLock::new(TrustStore::load().unwrap_or_default()));
+        let trust_store = Arc::new(RwLock::new(TrustStore::load()?));
         let pairing = Arc::new(PairingManager::new());
 
-        let app_state = Arc::new(AppState::new(
+        let app_state = Arc::new(AppState::load(
             identity.device_id,
             device_name.clone(),
-            receive_dir.clone(),
-        ));
+            receive_dir,
+        )?);
 
         let (discovery, discovery_rx) = DiscoveryManager::new(identity.device_id, device_name);
 
-        let (transfer, transfer_rx, pairing_rx) =
-            TransferEngine::new(identity.clone(), trust_store.clone(), receive_dir);
+        let (mut transfer, transfer_rx, pairing_rx) = TransferEngine::new(
+            identity.clone(),
+            trust_store.clone(),
+            app_state.receive_dir(),
+        );
+        transfer.set_device_name(app_state.device_name.clone());
 
         Ok(Arc::new(Self {
             app_state,

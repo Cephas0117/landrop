@@ -8,7 +8,10 @@
   let { selectedPeer }: { selectedPeer: Peer | null } = $props();
 
   let hovering = $state(false);
-  let message = $state("");
+  let ready = $derived(selectedPeer?.state === "Paired");
+  let message = $derived(!selectedPeer
+    ? "请先选择左侧设备"
+    : ready ? `拖放以发送至 ${selectedPeer.name}` : "请先与此设备配对");
 
   let unlistenHover: UnlistenFn | null = null;
   let unlistenDrop: UnlistenFn | null = null;
@@ -17,7 +20,6 @@
   onMount(async () => {
     unlistenHover = await listen<string[]>("tauri://drag-enter", () => {
       hovering = true;
-      message = selectedPeer ? `拖放以发送至 ${selectedPeer.name}` : "请先选择左侧设备";
     });
 
     unlistenCancel = await listen("tauri://drag-leave", () => {
@@ -28,8 +30,8 @@
       hovering = false;
       const paths = e.payload.paths;
       if (!paths || paths.length === 0) return;
-      if (!selectedPeer) {
-        toasts.warn("未选择设备", "请先点击左侧设备，再拖放文件");
+      if (!selectedPeer || !ready) {
+        toasts.warn(message);
         return;
       }
       try {
@@ -48,9 +50,9 @@
 </script>
 
 {#if hovering}
-  <div class="drop-overlay" class:no-peer={!selectedPeer} aria-hidden="true">
+  <div class="drop-overlay" class:no-peer={!ready} aria-hidden="true">
     <div class="drop-card glass-card">
-      <div class="drop-icon">{selectedPeer ? "📤" : "⚠️"}</div>
+      <div class="drop-icon">{ready ? "📤" : "⚠️"}</div>
       <p class="drop-message">{message}</p>
     </div>
   </div>

@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { onMount, onDestroy } from "svelte";
   import { devices, type Peer } from "../../lib/stores/devices.svelte";
 
   let { onSelect }: { onSelect?: (peer: Peer) => void } = $props();
@@ -19,20 +18,10 @@
   }
 
   function osIcon(os: string): string {
-    if (os.toLowerCase().includes("win")) return "🪟";
+    if (os.toLowerCase().startsWith("win")) return "🪟";
     if (os.toLowerCase().includes("mac") || os.toLowerCase().includes("darwin")) return "🍎";
-    return "🐧";
+    return os.toLowerCase().includes("linux") ? "🐧" : "💻";
   }
-
-  let intervalId: ReturnType<typeof setInterval>;
-
-  onMount(() => {
-    intervalId = setInterval(() => devices.clearExpired(5000), 4000);
-  });
-
-  onDestroy(() => {
-    clearInterval(intervalId);
-  });
 
   let peerList = $derived(devices.asList());
 </script>
@@ -148,11 +137,13 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    padding: 16px;
+    padding: 8px;
+    flex-shrink: 0;
   }
 
   svg {
-    overflow: visible;
+    height: min(42vh, 320px);
+    max-width: 100%;
   }
 
   .peer-node {

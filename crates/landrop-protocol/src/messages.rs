@@ -12,7 +12,7 @@ pub struct Capabilities {
 impl Default for Capabilities {
     fn default() -> Self {
         Self {
-            protocol_version: 1,
+            protocol_version: 2,
             max_chunk_size: 256 * 1024,
             supports_tls13: true,
             supports_resume: false,
@@ -97,8 +97,18 @@ pub struct Chunk {
     pub file_id: Uuid,
     pub seq: u32,
     pub offset: u64,
+    // Use MessagePack's binary encoding; an integer array expands compressed
+    // or encrypted payloads by roughly 50% before TLS.
+    #[serde(serialize_with = "serialize_chunk_data")]
     pub data: Vec<u8>,
     pub eof: bool,
+}
+
+fn serialize_chunk_data<S: serde::Serializer>(
+    data: &[u8],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_bytes(data)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -145,6 +155,7 @@ pub enum WireMessage {
     ChunkAck(ChunkAck),
     Done(Done),
     DoneAck(DoneAck),
+    Reject { session_id: Uuid, reason: String },
 }
 
 #[cfg(test)]
@@ -174,11 +185,15 @@ mod tests {
             file_id: Uuid::new_v4(),
             seq: 42,
             offset: 1024,
-            data: vec![0u8; 256],
+            data: vec![0xff; 256 * 1024],
             eof: false,
         });
         let encoded = rmp_serde::to_vec(&msg).unwrap();
         let decoded: WireMessage = rmp_serde::from_slice(&encoded).unwrap();
-        assert!(matches!(decoded, WireMessage::Chunk(_)));
+        assert!(encoded.len() < 256 * 1024 + 128);
+        let WireMessage::Chunk(chunk) = decoded else {
+            panic!("expected chunk")
+        };
+        assert_eq!(chunk.data, vec![0xff; 256 * 1024]);
     }
 }

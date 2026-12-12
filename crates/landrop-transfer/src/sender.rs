@@ -8,49 +8,40 @@ use landrop_protocol::{
 };
 use landrop_state::transfer::TransferProgress;
 use tokio::fs::File;
-use tokio::io::{AsyncReadExt, AsyncSeekExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, BufReader};
 use tokio::sync::mpsc;
+use tokio_rustls::client::TlsStream;
 use tokio_util::codec::Framed;
 use uuid::Uuid;
 
-use crate::{ewma::EwmaTracker, read_message, send_message};
+use crate::{
+    ewma::EwmaTracker, read_message, read_with_timeout, send_message, CONFIRM_TIMEOUT, IO_TIMEOUT,
+};
 
 const CHUNK_SIZE: usize = 256 * 1024;
 const ACK_EVERY: u32 = 4;
-type ClientStream = tokio_rustls::client::TlsStream<tokio::net::TcpStream>;
-type ClientFramed = Framed<ClientStream, FrameCodec>;
 
 pub struct Sender;
 
 impl Sender {
-    pub async fn run(
-        stream: ClientStream,
+    pub async fn run<T: AsyncRead + AsyncWrite + Unpin>(
+        stream: TlsStream<T>,
         paths: Vec<PathBuf>,
         _transfer_id: Uuid,
         progress_tx: mpsc::Sender<TransferProgress>,
-        cancel_rx: mpsc::Receiver<()>,
-    ) -> Result<()> {
-        let manifest = ManifestBuilder::build(&paths)?;
-        Self::run_prepared(stream, paths, manifest, progress_tx, cancel_rx).await
-    }
-
-    pub(crate) async fn run_prepared(
-        stream: ClientStream,
-        paths: Vec<PathBuf>,
-        manifest: Manifest,
-        progress_tx: mpsc::Sender<TransferProgress>,
         mut cancel_rx: mpsc::Receiver<()>,
     ) -> Result<()> {
+        let (manifest, sources) = ManifestBuilder::build_with_sources(&paths)?;
         tokio::select! {
             biased;
-            _ = cancel_rx.recv() => anyhow::bail!("transfer canceled"),
-            result = Self::transfer(stream, paths, manifest, progress_tx) => result,
+            Some(()) = cancel_rx.recv() => anyhow::bail!("transfer canceled"),
+            result = Self::transfer(stream, sources, manifest, progress_tx) => result,
         }
     }
 
-    async fn transfer(
-        stream: ClientStream,
-        paths: Vec<PathBuf>,
+    pub(crate) async fn transfer<T: AsyncRead + AsyncWrite + Unpin>(
+        stream: TlsStream<T>,
+        sources: Vec<PathBuf>,
         manifest: Manifest,
         progress_tx: mpsc::Sender<TransferProgress>,
     ) -> Result<()> {
@@ -60,9 +51,18 @@ impl Sender {
         let mut framed = Framed::new(stream, FrameCodec);
         send_message(&mut framed, WireMessage::Manifest(manifest.clone())).await?;
 
-        let ack = match read_message(&mut framed, "ManifestAck").await? {
+        // The receiver can spend up to two minutes confirming, then prepare the directory.
+        let ack = match read_with_timeout(&mut framed, "ManifestAck", CONFIRM_TIMEOUT + IO_TIMEOUT)
+            .await?
+        {
+            WireMessage::Reject {
+                session_id: id,
+                reason,
+            } if id == session_id => {
+                anyhow::bail!("对方拒绝接收：{reason}");
+            }
             WireMessage::ManifestAck(a) => a,
-            other => anyhow::bail!("expected ManifestAck, got {other:?}"),
+            _ => anyhow::bail!("expected ManifestAck"),
         };
         ensure!(ack.session_id == session_id, "ManifestAck session mismatch");
         ensure!(
@@ -81,26 +81,27 @@ impl Sender {
         let mut ewma = EwmaTracker::new();
         let started = Instant::now();
 
-        for (entry, file_ack) in manifest.files.iter().zip(&ack.files) {
+        ensure!(
+            sources.len() == manifest.files.len(),
+            "source count mismatch"
+        );
+        for ((entry, file_ack), src_path) in manifest.files.iter().zip(&ack.files).zip(sources) {
             if entry.is_dir {
                 continue;
             }
-            if file_ack.decision == FileDecision::SkipAlreadyPresent {
-                files_done += 1;
-                bytes_sent += entry.size;
-                continue;
-            }
-            let resume_offset = match file_ack.decision {
-                FileDecision::RestartFile { resume_offset } => resume_offset,
-                _ => 0,
-            };
-            ensure!(resume_offset <= entry.size, "invalid resume offset");
-            let src_path = find_source_path(&paths, &entry.relative_path)
-                .with_context(|| format!("source not found: {}", entry.relative_path))?;
-            let mut reader = BufReader::new(File::open(src_path).await?);
-            reader.seek(std::io::SeekFrom::Start(resume_offset)).await?;
-            bytes_sent += resume_offset;
-            let mut offset = resume_offset;
+            // No content digest is negotiated. A size-only skip or resume
+            // could silently combine different files or lose the new file.
+            ensure!(
+                file_ack.decision == FileDecision::Send,
+                "接收端不支持安全重传，请更新对方应用"
+            );
+            let file = File::open(&src_path).await?;
+            ensure!(
+                file.metadata().await?.len() == entry.size,
+                "source file size changed"
+            );
+            let mut reader = BufReader::new(file);
+            let mut offset = 0u64;
             let mut seq = 0u32;
             let mut buf = vec![0u8; CHUNK_SIZE];
 
@@ -125,22 +126,25 @@ impl Sender {
                 offset += n as u64;
                 bytes_sent += n as u64;
                 if (seq + 1) % ACK_EVERY == 0 {
-                    expect_chunk_ack(&mut framed, session_id, entry.file_id, seq).await?;
+                    expect_chunk_ack(&mut framed, session_id, entry.file_id, seq, offset).await?;
                 }
                 seq += 1;
                 let speed = ewma.update(bytes_sent);
-                let _ = progress_tx.try_send(TransferProgress {
-                    bytes_sent,
-                    total_bytes,
-                    speed_bps: speed,
-                    eta_secs: if speed > 0.0 {
-                        total_bytes.saturating_sub(bytes_sent) as f64 / speed
-                    } else {
-                        0.0
-                    },
-                    files_done,
-                    files_total,
-                });
+                // Keep a slot for final progress, even if the UI is not draining.
+                if progress_tx.capacity() > 1 {
+                    let _ = progress_tx.try_send(TransferProgress {
+                        bytes_sent,
+                        total_bytes,
+                        speed_bps: speed,
+                        eta_secs: if speed > 0.0 {
+                            total_bytes.saturating_sub(bytes_sent) as f64 / speed
+                        } else {
+                            0.0
+                        },
+                        files_done,
+                        files_total,
+                    });
+                }
             }
 
             send_message(
@@ -157,7 +161,7 @@ impl Sender {
             .await?;
             // Every EOF has its own acknowledgement, including empty files and
             // files ending exactly on a four-chunk boundary.
-            expect_chunk_ack(&mut framed, session_id, entry.file_id, seq).await?;
+            expect_chunk_ack(&mut framed, session_id, entry.file_id, seq, offset).await?;
             files_done += 1;
         }
 
@@ -180,57 +184,46 @@ impl Sender {
             WireMessage::DoneAck(ack) => {
                 ensure!(ack.session_id == session_id, "DoneAck session mismatch");
                 ensure!(
-                    ack.success && ack.failed_files.is_empty() && ack.stats.files_failed == 0,
+                    ack.success
+                        && ack.failed_files.is_empty()
+                        && ack.stats.files_failed == 0
+                        && ack.stats.files_completed == files_total
+                        && ack.stats.files_total == files_total
+                        && ack.stats.total_bytes == total_bytes
+                        && ack.stats.transferred_bytes == total_bytes,
                     "receiver failed to save all files"
                 );
             }
-            other => anyhow::bail!("expected DoneAck, got {other:?}"),
+            _ => anyhow::bail!("expected DoneAck"),
         }
-        let _ = progress_tx
-            .send(TransferProgress {
-                bytes_sent: total_bytes,
-                total_bytes,
-                speed_bps: 0.0,
-                eta_secs: 0.0,
-                files_done,
-                files_total,
-            })
-            .await;
+        let _ = progress_tx.try_send(TransferProgress {
+            bytes_sent: total_bytes,
+            total_bytes,
+            speed_bps: 0.0,
+            eta_secs: 0.0,
+            files_done,
+            files_total,
+        });
         Ok(())
     }
 }
 
-async fn expect_chunk_ack(
-    framed: &mut ClientFramed,
+async fn expect_chunk_ack<T: AsyncRead + AsyncWrite + Unpin>(
+    framed: &mut Framed<T, FrameCodec>,
     session_id: Uuid,
     file_id: Uuid,
     seq: u32,
+    committed_bytes: u64,
 ) -> Result<()> {
     match read_message(framed, "ChunkAck").await? {
         WireMessage::ChunkAck(ack) => ensure!(
-            ack.session_id == session_id && ack.file_id == file_id && ack.seq == seq,
+            ack.session_id == session_id
+                && ack.file_id == file_id
+                && ack.seq == seq
+                && ack.committed_bytes == committed_bytes,
             "ChunkAck does not match the sent chunk"
         ),
-        other => anyhow::bail!("expected ChunkAck, got {other:?}"),
+        _ => anyhow::bail!("expected ChunkAck"),
     }
     Ok(())
-}
-
-fn find_source_path(paths: &[PathBuf], relative_path: &str) -> Option<PathBuf> {
-    for p in paths {
-        if p.is_file() {
-            if p.file_name()
-                .map(|n| n.to_string_lossy() == relative_path)
-                .unwrap_or(false)
-            {
-                return Some(p.clone());
-            }
-        } else if p.is_dir() {
-            let candidate = p.parent().unwrap_or(p).join(relative_path);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
 }

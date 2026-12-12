@@ -111,14 +111,15 @@ impl DeviceIdentity {
     }
 
     pub fn server_config(&self) -> Result<Arc<ServerConfig>> {
-        let config =
+        let mut config =
             ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
                 .with_protocol_versions(&[&rustls::version::TLS13])?
-                .with_no_client_auth()
+                .with_client_cert_verifier(Arc::new(crate::verifier::DeviceCertVerifier))
                 .with_single_cert(
                     vec![self.cert.clone()],
                     PrivateKeyDer::from(PrivatePkcs8KeyDer::from(self.key_pair.serialize_der())),
                 )?;
+        config.alpn_protocols = vec![crate::ALPN_PROTOCOL.to_vec()];
         Ok(Arc::new(config))
     }
 
@@ -126,12 +127,16 @@ impl DeviceIdentity {
         &self,
         verifier: Arc<dyn ServerCertVerifier>,
     ) -> Result<Arc<ClientConfig>> {
-        let config =
+        let mut config =
             ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
                 .with_protocol_versions(&[&rustls::version::TLS13])?
                 .dangerous()
                 .with_custom_certificate_verifier(verifier)
-                .with_no_client_auth();
+                .with_client_auth_cert(
+                    vec![self.cert.clone()],
+                    PrivateKeyDer::from(PrivatePkcs8KeyDer::from(self.key_pair.serialize_der())),
+                )?;
+        config.alpn_protocols = vec![crate::ALPN_PROTOCOL.to_vec()];
         Ok(Arc::new(config))
     }
 }
@@ -149,6 +154,84 @@ fn encode_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{verifier::TofuVerifier, TrustStore};
+    use parking_lot::RwLock;
+    use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+    #[tokio::test]
+    async fn both_endpoints_receive_the_other_device_certificate() -> Result<()> {
+        let client = DeviceIdentity::generate()?;
+        let server = DeviceIdentity::generate()?;
+        let mut trust = TrustStore::default();
+        trust.add_peer(server.device_id, server.fingerprint.0.clone())?;
+        let verifier = TofuVerifier::new(Arc::new(RwLock::new(trust)));
+        verifier.set_peer_id_hint(server.device_id);
+        let connector = TlsConnector::from(client.client_config(verifier)?);
+        let acceptor = TlsAcceptor::from(server.server_config()?);
+        let (a, b) = tokio::io::duplex(16 * 1024);
+        let (outgoing, incoming) = tokio::join!(
+            connector.connect("landrop".try_into()?, a),
+            acceptor.accept(b),
+        );
+        let outgoing = outgoing?;
+        let incoming = incoming?;
+        assert_eq!(
+            outgoing.get_ref().1.alpn_protocol(),
+            Some(crate::ALPN_PROTOCOL)
+        );
+        assert_eq!(
+            incoming.get_ref().1.alpn_protocol(),
+            Some(crate::ALPN_PROTOCOL)
+        );
+        assert_eq!(
+            outgoing.get_ref().1.peer_certificates().unwrap()[0],
+            server.cert
+        );
+        assert_eq!(
+            incoming.get_ref().1.peer_certificates().unwrap()[0],
+            client.cert
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejects_missing_client_certificate_even_during_pairing() -> Result<()> {
+        let verifier = TofuVerifier::new(Arc::new(RwLock::new(TrustStore::default())));
+        let config =
+            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_protocol_versions(&[&rustls::version::TLS13])?
+                .dangerous()
+                .with_custom_certificate_verifier(verifier)
+                .with_no_client_auth();
+        let connector = TlsConnector::from(Arc::new(config));
+        let acceptor = TlsAcceptor::from(DeviceIdentity::generate()?.server_config()?);
+        let (a, b) = tokio::io::duplex(16 * 1024);
+        let (_, incoming) = tokio::join!(
+            connector.connect("landrop".try_into()?, a),
+            acceptor.accept(b),
+        );
+        assert!(incoming.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejects_changed_server_certificate() -> Result<()> {
+        let client = DeviceIdentity::generate()?;
+        let paired = DeviceIdentity::generate()?;
+        let mut trust = TrustStore::default();
+        trust.add_peer(paired.device_id, paired.fingerprint.0)?;
+        let verifier = TofuVerifier::new(Arc::new(RwLock::new(trust)));
+        verifier.set_peer_id_hint(paired.device_id);
+        let connector = TlsConnector::from(client.client_config(verifier)?);
+        let acceptor = TlsAcceptor::from(DeviceIdentity::generate()?.server_config()?);
+        let (a, b) = tokio::io::duplex(16 * 1024);
+        let (outgoing, _) = tokio::join!(
+            connector.connect("landrop".try_into()?, a),
+            acceptor.accept(b),
+        );
+        assert!(outgoing.is_err());
+        Ok(())
+    }
 
     #[test]
     fn generates_stable_fingerprint_format() {

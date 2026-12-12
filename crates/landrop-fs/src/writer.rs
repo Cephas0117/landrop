@@ -1,11 +1,17 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
-use landrop_protocol::{FileAck, FileDecision, FileEntry, Manifest, ManifestAck};
-use tokio::fs::{self, File, OpenOptions};
+use anyhow::{ensure, Context, Result};
+use landrop_protocol::{FileAck, FileDecision, Manifest, ManifestAck};
+use tempfile::{NamedTempFile, TempPath};
+use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
+use tokio::task::spawn_blocking;
 use uuid::Uuid;
+
+use crate::{numbered_path, validate_relative_path};
 
 pub struct FileWriter {
     receive_dir: PathBuf,
@@ -13,7 +19,10 @@ pub struct FileWriter {
 }
 
 struct FileHandle {
-    file: File,
+    relative_path: PathBuf,
+    // Open only the active file. Dropping a failed transfer cleans up its
+    // temporary data instead of leaving a partial file under the final name.
+    output: Option<(File, TempPath)>,
     written: u64,
     expected_size: u64,
 }
@@ -27,71 +36,61 @@ impl FileWriter {
     }
 
     pub async fn prepare_manifest(&mut self, manifest: &Manifest) -> Result<ManifestAck> {
+        ensure!(self.handles.is_empty(), "another transfer is in progress");
+        ensure!(!manifest.files.is_empty(), "empty manifest");
+        let mut ids = HashSet::new();
+        let mut dirs = HashSet::new();
+        let mut handles = HashMap::new();
         let mut file_acks = Vec::new();
+        let mut total = 0u64;
 
         for entry in &manifest.files {
-            let dest = self.receive_dir.join(&entry.relative_path);
-            Self::validate_dest(&self.receive_dir, &dest)?;
-
-            let ack = if entry.is_dir {
-                fs::create_dir_all(&dest).await?;
-                FileAck {
-                    file_id: entry.file_id,
-                    decision: FileDecision::SkipAlreadyPresent,
-                }
+            validate_relative_path(&entry.relative_path)?;
+            ensure!(ids.insert(entry.file_id), "duplicate file ID");
+            let path = PathBuf::from(&entry.relative_path);
+            let decision = if entry.is_dir {
+                ensure!(entry.size == 0, "nonzero directory size");
+                dirs.insert(path);
+                FileDecision::SkipAlreadyPresent
             } else {
-                self.prepare_file(entry, &dest).await?
+                total = total
+                    .checked_add(entry.size)
+                    .context("manifest size overflow")?;
+                dirs.insert(path.parent().context("missing parent")?.to_path_buf());
+                handles.insert(
+                    entry.file_id,
+                    FileHandle {
+                        relative_path: path,
+                        output: None,
+                        written: 0,
+                        expected_size: entry.size,
+                    },
+                );
+                FileDecision::Send
             };
-            file_acks.push(ack);
+            file_acks.push(FileAck {
+                file_id: entry.file_id,
+                decision,
+            });
         }
+        ensure!(total == manifest.total_bytes, "manifest size mismatch");
+
+        // Validate all entries before creating anything, including empty dirs.
+        let root = self.receive_dir.clone();
+        self.receive_dir = spawn_blocking(move || -> Result<PathBuf> {
+            fs::create_dir_all(&root)?;
+            let root = fs::canonicalize(root)?;
+            for dir in dirs {
+                ensure_directory(&root, &dir)?;
+            }
+            Ok(root)
+        })
+        .await??;
+        self.handles = handles;
 
         Ok(ManifestAck {
             session_id: manifest.session_id,
             files: file_acks,
-        })
-    }
-
-    async fn prepare_file(&mut self, entry: &FileEntry, dest: &Path) -> Result<FileAck> {
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent).await?;
-        }
-
-        // Size alone does not prove that an existing file is the same source.
-        // Never skip, append to, or truncate an unrelated file on that basis.
-        let mut candidate = dest.to_path_buf();
-        let mut suffix = 0u64;
-        let file = loop {
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&candidate)
-                .await
-            {
-                Ok(file) => break file,
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    suffix += 1;
-                    let mut name = dest.file_stem().unwrap_or_default().to_os_string();
-                    name.push(format!(" ({suffix})"));
-                    if let Some(ext) = dest.extension() {
-                        name.push(".");
-                        name.push(ext);
-                    }
-                    candidate = dest.with_file_name(name);
-                }
-                Err(e) => return Err(e.into()),
-            }
-        };
-        self.handles.insert(
-            entry.file_id,
-            FileHandle {
-                file,
-                written: 0,
-                expected_size: entry.size,
-            },
-        );
-        Ok(FileAck {
-            file_id: entry.file_id,
-            decision: FileDecision::Send,
         })
     }
 
@@ -100,11 +99,27 @@ impl FileWriter {
             .handles
             .get_mut(&file_id)
             .ok_or_else(|| anyhow::anyhow!("no open handle for file {}", file_id))?;
-        anyhow::ensure!(
+        ensure!(
             data.len() as u64 <= handle.expected_size - handle.written,
             "chunk exceeds declared file size"
         );
-        handle.file.write_all(data).await?;
+        if handle.output.is_none() {
+            let root = self.receive_dir.clone();
+            let parent = handle
+                .relative_path
+                .parent()
+                .context("missing parent")?
+                .to_path_buf();
+            let temp = spawn_blocking(move || -> Result<NamedTempFile> {
+                ensure_directory(&root, &parent)?;
+                Ok(NamedTempFile::new_in(root.join(parent))?)
+            })
+            .await??;
+            let (file, path) = temp.into_parts();
+            handle.output = Some((File::from_std(file), path));
+        }
+        let (file, _) = handle.output.as_mut().context("missing temporary file")?;
+        file.write_all(data).await?;
         handle.written += data.len() as u64;
         Ok(handle.written)
     }
@@ -114,24 +129,34 @@ impl FileWriter {
             .handles
             .get(&file_id)
             .ok_or_else(|| anyhow::anyhow!("no open handle for file {file_id}"))?;
-        anyhow::ensure!(offset == handle.written, "chunk offset mismatch");
+        ensure!(offset == handle.written, "chunk offset mismatch");
         self.write_chunk(file_id, data).await
     }
 
     pub async fn finalize_file(&mut self, file_id: Uuid) -> Result<()> {
-        let handle = self
-            .handles
-            .get(&file_id)
-            .ok_or_else(|| anyhow::anyhow!("no open handle for file {file_id}"))?;
-        anyhow::ensure!(
+        let handle = self.handles.get(&file_id).context("unknown file")?;
+        ensure!(
             handle.written == handle.expected_size,
             "incomplete file at EOF"
         );
-        if let Some(mut handle) = self.handles.remove(&file_id) {
-            handle.file.flush().await?;
-            handle.file.sync_all().await?;
+        if handle.output.is_none() {
+            self.write_chunk(file_id, &[]).await?;
         }
-        Ok(())
+        let handle = self.handles.remove(&file_id).context("unknown file")?;
+        let (mut file, temp) = handle.output.context("missing temporary file")?;
+        file.flush().await?;
+        file.sync_all().await?;
+        drop(file);
+
+        let root = self.receive_dir.clone();
+        spawn_blocking(move || {
+            ensure_directory(
+                &root,
+                handle.relative_path.parent().context("missing parent")?,
+            )?;
+            publish(temp, &root.join(handle.relative_path))
+        })
+        .await?
     }
 
     pub async fn finalize_all(&mut self) -> Result<()> {
@@ -141,21 +166,54 @@ impl FileWriter {
         }
         Ok(())
     }
+}
 
-    fn validate_dest(receive_dir: &Path, dest: &Path) -> Result<()> {
-        let dest_str = dest.to_string_lossy();
-        if dest_str.contains("..") {
-            anyhow::bail!("path traversal in destination: {}", dest_str);
-        }
-        let recv_str = receive_dir.to_string_lossy();
-        let dest_abs = if dest.is_absolute() {
-            dest.to_path_buf()
-        } else {
-            receive_dir.join(dest)
+// Check each existing component before descending into it. In particular, do
+// not call create_dir_all on a path containing names supplied by the sender.
+fn ensure_directory(root: &Path, relative: &Path) -> Result<()> {
+    let mut current = root.to_path_buf();
+    for part in relative {
+        current.push(part);
+        let meta = match fs::symlink_metadata(&current) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == ErrorKind::NotFound => match fs::create_dir(&current) {
+                Ok(()) => continue,
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => fs::symlink_metadata(&current)?,
+                Err(e) => return Err(e.into()),
+            },
+            Err(e) => return Err(e.into()),
         };
-        if !dest_abs.to_string_lossy().starts_with(recv_str.as_ref()) {
-            anyhow::bail!("destination escapes receive dir: {}", dest_abs.display());
+        ensure!(
+            meta.is_dir() && !meta.is_symlink(),
+            "无效的接收目录：{}",
+            current.display()
+        );
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            // Junctions, like symlinks, may redirect writes outside the root.
+            ensure!(
+                meta.file_attributes() & 0x400 == 0,
+                "无法写入重解析目录：{}",
+                current.display()
+            );
         }
-        Ok(())
+    }
+    Ok(())
+}
+
+fn publish(mut temp: TempPath, dest: &Path) -> Result<()> {
+    let mut candidate = dest.to_path_buf();
+    let mut suffix = 0u64;
+    loop {
+        match temp.persist_noclobber(&candidate) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.error.kind() == ErrorKind::AlreadyExists => {
+                temp = e.path;
+                suffix += 1;
+                candidate = numbered_path(dest, suffix, false);
+            }
+            Err(e) => return Err(e.into()),
+        }
     }
 }
