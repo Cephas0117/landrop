@@ -32,7 +32,7 @@
     <span class="direction">{transfer.direction === "Send" ? "↑" : "↓"}</span>
     <span class="peer">{transfer.peerName}</span>
     <span class="status" class:error={transfer.status === "Failed"}>
-      {statusLabels[transfer.status]}
+      {transfer.status === "Queued" && transfer.direction === "Send" ? "等待对方确认接收" : statusLabels[transfer.status]}
     </span>
     <button class="cancel-btn" disabled={cancelling} onclick={cancel} aria-label="取消传输">✕</button>
   </div>

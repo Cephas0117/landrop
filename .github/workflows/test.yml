@@ -30,5 +30,9 @@ jobs:
         working-directory: frontend
       - run: npm run build
         working-directory: frontend
-      - run: cargo test --workspace --exclude landrop --locked
+      - run: cargo test --workspace --locked
       - run: cargo check --workspace --locked
+      - name: Build desktop app with embedded frontend
+        run: node frontend/node_modules/@tauri-apps/cli/tauri.js build --ci --debug --no-bundle -- --locked
+      - name: Verify WebView startup and TLS discovery
+        run: cargo run --locked -p landrop-testkit --example desktop_smoke -- target/debug/landrop${{ runner.os == 'Windows' && '.exe' || '' }}

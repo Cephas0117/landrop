@@ -2,7 +2,7 @@
   import { transfers, finished, statusLabels } from "../../lib/stores/transfers.svelte";
   import { formatSize } from "../../lib/utils/format";
 
-  let collapsed = $state(true);
+  let collapsed = $state(false);
   let history = $derived(transfers.asList().filter(finished).reverse());
 </script>
 
@@ -26,6 +26,7 @@
             <span class="peer">{t.peerName}</span>
             <span class="st" title={t.error}>{statusLabels[t.status]}</span>
           </div>
+          {#if t.error}<p class="reason">{t.error}</p>{/if}
         {/each}
       {/if}
     </div>
@@ -94,6 +95,8 @@
     color: rgba(241, 245, 249, 0.5);
     border-bottom: 1px solid rgba(255, 255, 255, 0.04);
   }
+
+  .reason { color: #fda4af; font-size: 12px; padding: 4px 16px 10px; overflow-wrap: anywhere; }
 
   .history-row.failed .st {
     color: rgba(239, 68, 68, 0.7);

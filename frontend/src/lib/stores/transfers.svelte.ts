@@ -18,6 +18,7 @@ export interface Transfer {
   progress: TransferProgress;
   name: string;
   error?: string;
+  directory?: string;
 }
 
 export const statusLabels: Record<Transfer["status"], string> = {
@@ -79,10 +80,10 @@ export const transfers = {
     _transfers = restored;
   },
 
-  start(data: IncomingTransfer | QueuedTransfer) {
+  start(data: IncomingTransfer | QueuedTransfer, directory?: string) {
     const current = _transfers.get(data.transfer_id);
     if (current && current.status !== "Pending") return;
-    _transfers = new Map(_transfers).set(data.transfer_id, fromPayload(data));
+    _transfers = new Map(_transfers).set(data.transfer_id, { ...fromPayload(data), directory });
   },
 
   updateProgress(data: ProgressUpdate) {
@@ -94,7 +95,12 @@ export const transfers = {
   finish(id: string, status: HistoryEntry["status"], error?: string) {
     const t = _transfers.get(id);
     if (!t || finished(t)) return false;
-    _transfers = new Map(_transfers).set(id, { ...t, status, error });
+    const next = new Map(_transfers);
+    next.delete(id);
+    next.set(id, { ...t, status, error });
+    const history = [...next.values()].filter(finished);
+    for (const old of history.slice(0, Math.max(0, history.length - 100))) next.delete(old.id);
+    _transfers = next;
     return true;
   },
 };

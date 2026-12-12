@@ -1,41 +1,11 @@
 <script lang="ts">
-  import { onMount, onDestroy } from "svelte";
-  import { ipc, type PairingOutgoing, type PairingResolved } from "../../lib/ipc";
-  import { toasts } from "../../lib/stores/toast.svelte";
+  import type { PairingOutgoing } from "../../lib/ipc";
 
-  let outgoing = $state<PairingOutgoing | null>(null);
-  const unlisteners: Array<() => void> = [];
-
-  let pinChunks = $derived(
-    outgoing ? [outgoing.pin.slice(0, 3), outgoing.pin.slice(3, 6)] : []
-  );
-
-  onMount(async () => {
-    unlisteners.push(
-      await ipc.listenPairingOutgoing((data) => {
-        outgoing = data;
-      }),
-      await ipc.listenPairingResolved((data: PairingResolved) => {
-        if (!outgoing || outgoing.session_id !== data.session_id) return;
-        if (data.accepted) {
-          toasts.success("配对成功", `已与 ${outgoing.peer_name} 建立信任`);
-        } else {
-          toasts.warn("配对被拒绝", `${outgoing.peer_name} 拒绝了配对请求`);
-        }
-        outgoing = null;
-      })
-    );
-  });
-
-  onDestroy(() => unlisteners.forEach((fn) => fn()));
-
-  function cancel() {
-    outgoing = null;
-  }
+  let { outgoing, hide }: { outgoing: PairingOutgoing; hide: () => void } = $props();
+  let pinChunks = $derived([outgoing.pin.slice(0, 3), outgoing.pin.slice(3, 6)]);
 </script>
 
-{#if outgoing}
-  <div class="overlay" role="dialog" aria-modal="true" aria-label="正在配对">
+<div class="overlay" role="dialog" aria-modal="true" aria-label="正在配对">
     <div class="modal glass-card">
       <div class="spinner-row">
         <div class="spinner"></div>
@@ -55,11 +25,10 @@
       <p class="hint">两台设备显示的 PIN 码必须一致</p>
 
       <div class="actions">
-        <button class="btn btn-cancel" onclick={cancel}>取消</button>
+        <button class="btn btn-cancel" onclick={hide}>隐藏</button>
       </div>
     </div>
   </div>
-{/if}
 
 <style>
   .overlay {

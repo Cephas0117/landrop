@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount, onDestroy } from "svelte";
   import { open } from "@tauri-apps/plugin-dialog";
-  import { ipc, type AppInfo } from "./lib/ipc";
+  import { ipc, type AppInfo, type PairingRequest, type PairingOutgoing as Outgoing } from "./lib/ipc";
   import { devices, type Peer } from "./lib/stores/devices.svelte";
   import { transfers } from "./lib/stores/transfers.svelte";
   import { toasts } from "./lib/stores/toast.svelte";
@@ -17,6 +17,10 @@
   import ToastStack from "./components/common/ToastStack.svelte";
 
   let appInfo = $state<AppInfo | null>(null);
+  let startupError = $state("");
+  let requests = $state<PairingRequest[]>([]);
+  let outgoing = $state<Outgoing | null>(null);
+  let hiddenPair = $state("");
   let selectedId = $state<string | null>(null);
   let selectedPeer = $derived(selectedId ? devices.peers.get(selectedId) ?? null : null);
   let manualAddress = $state("");
@@ -35,9 +39,44 @@
     else unlisteners.push(stop);
   }
 
+  async function startServices() {
+    booting = true;
+    startupError = "";
+    try {
+      appInfo = await ipc.appBootstrap();
+      try {
+        transfers.restore(await ipc.listTransferHistory());
+      } catch (error) {
+        toasts.warn("读取传输记录失败", String(error));
+      }
+      try {
+        await ipc.discoveryStart();
+        toasts.success("LANDrop 已就绪", appInfo.device_name);
+      } catch (error) {
+        toasts.warn("自动发现不可用，请手动添加设备", String(error));
+      }
+      for (const peer of await ipc.listPeers()) devices.addOrUpdate(peer);
+    } catch (error) {
+      startupError = String(error);
+    } finally {
+      booting = false;
+    }
+  }
+
   onMount(async () => {
     try {
       await Promise.all([
+        ipc.listenPairingRequest((data) => requests.push(data)),
+        ipc.listenPairingOutgoing((data) => outgoing = data),
+        ipc.listenPairingResolved(({ session_id, accepted }) => {
+          const peer = outgoing?.session_id === session_id
+            ? outgoing : requests.find((r) => r.session_id === session_id);
+          if (outgoing?.session_id === session_id) outgoing = null;
+          requests = requests.filter((r) => r.session_id !== session_id);
+          if (!peer) return;
+          if (accepted) toasts.success("配对成功", peer.peer_name);
+          else toasts.warn("配对未完成", "请求已被拒绝、过期或连接中断");
+        }),
         ipc.listenPeerUpsert((peer) => {
           const isNew = !devices.peers.has(peer.id);
           devices.addOrUpdate(peer);
@@ -51,16 +90,18 @@
         }),
         ipc.listenIncoming((data) => transfers.start(data)),
         ipc.listenTransferQueued((data) => {
-          transfers.start(data);
+          transfers.start(data, data.direction === "Receive" ? appInfo?.receive_dir : undefined);
           const action = data.direction === "Send"
-            ? `正在发送至 ${data.peer_name}`
+            ? `等待 ${data.peer_name} 确认接收`
             : `正在接收来自 ${data.peer_name} 的文件`;
           toasts.info(action, data.transfer_name);
         }),
         ipc.listenProgress((data) => transfers.updateProgress(data)),
         ipc.listenCompleted((id) => {
           if (transfers.finish(id, "Completed")) {
-            toasts.success("传输完成", transfers.map.get(id)?.name);
+            const t = transfers.map.get(id);
+            if (t?.directory) toasts.success("文件已接收", `保存到 ${t.directory}`);
+            else toasts.success("传输完成", t?.name);
           }
         }),
         ipc.listenCancelled((id) => {
@@ -76,23 +117,9 @@
       ].map(register));
       if (disposed) return;
 
-      appInfo = await ipc.appBootstrap();
-      try {
-        transfers.restore(await ipc.listTransferHistory());
-      } catch (error) {
-        toasts.warn("读取传输记录失败", String(error));
-      }
-      try {
-        await ipc.discoveryStart();
-      } catch (error) {
-        toasts.warn("自动发现不可用，请手动添加设备", String(error));
-      }
-      const peers = await ipc.listPeers();
-      for (const p of peers) devices.addOrUpdate(p);
-      toasts.success("LANDrop 已就绪", appInfo.device_name);
+      await startServices();
     } catch (e) {
-      toasts.error("启动失败", String(e));
-    } finally {
+      startupError = String(e);
       booting = false;
     }
   });
@@ -216,11 +243,11 @@
         aria-label="设备 IP 地址"
         placeholder="IP 地址或 IP:端口"
         bind:value={manualAddress}
-        disabled={probing}
+        disabled={probing || !!startupError}
         spellcheck="false"
         required
       />
-      <button class="send-btn" disabled={probing || !manualAddress.trim()}>
+      <button class="send-btn" disabled={probing || !!startupError || !manualAddress.trim()}>
         {probing ? "连接中…" : "添加设备"}
       </button>
     </form>
@@ -267,7 +294,13 @@
       </div>
     </header>
 
-    {#if !selectedPeer && transfers.asList().length === 0}
+    {#if startupError}
+      <div class="empty-state center" role="alert">
+        <p class="empty-title">启动失败</p>
+        <p>{startupError}</p>
+        <button class="send-btn" onclick={() => window.location.reload()}>重新启动</button>
+      </div>
+    {:else if !selectedPeer && transfers.asList().length === 0}
       <div class="empty-state center">
         <div class="empty-icon large">💻</div>
         <p class="empty-title">准备就绪</p>
@@ -286,8 +319,13 @@
   <!-- Global overlays -->
   <DragDropZone {selectedPeer} />
   <IncomingTransfer directory={appInfo?.receive_dir} />
-  <PinOverlay />
-  <PairingOutgoing />
+  {#if requests.length}
+    {#key requests[0].session_id}
+      <PinOverlay request={requests[0]} />
+    {/key}
+  {:else if outgoing && hiddenPair !== outgoing.session_id}
+    <PairingOutgoing {outgoing} hide={() => hiddenPair = outgoing?.session_id ?? ""} />
+  {/if}
 </div>
 
 <!-- Toast notifications -->

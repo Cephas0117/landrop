@@ -1,37 +1,25 @@
 <script lang="ts">
-  import { onMount, onDestroy } from "svelte";
   import { ipc, type PairingRequest } from "../../lib/ipc";
+  import { toasts } from "../../lib/stores/toast.svelte";
 
-  let request = $state<PairingRequest | null>(null);
-  let unlisten: (() => void) | null = null;
+  let { request }: { request: PairingRequest } = $props();
+  let deciding = $state(false);
+  let pinChunks = $derived([request.pin.slice(0, 3), request.pin.slice(3, 6)]);
 
-  let pinChunks = $derived(
-    request ? [request.pin.slice(0, 3), request.pin.slice(3, 6)] : []
-  );
-
-  onMount(async () => {
-    unlisten = await ipc.listenPairingRequest((req) => {
-      request = req;
-    });
-  });
-
-  onDestroy(() => unlisten?.());
-
-  async function accept() {
-    if (!request) return;
-    await ipc.acceptPair(request.session_id);
-    request = null;
-  }
-
-  async function reject() {
-    if (!request) return;
-    await ipc.rejectPair(request.session_id);
-    request = null;
+  async function decide(accept: boolean) {
+    if (deciding) return;
+    deciding = true;
+    try {
+      if (accept) await ipc.acceptPair(request.session_id);
+      else await ipc.rejectPair(request.session_id);
+    } catch (error) {
+      deciding = false;
+      toasts.error("配对失败", String(error));
+    }
   }
 </script>
 
-{#if request}
-  <div class="overlay" role="dialog" aria-modal="true" aria-label="配对请求">
+<div class="overlay" role="dialog" aria-modal="true" aria-label="配对请求">
     <div class="modal glass-card">
       <h2 class="title">收到配对请求</h2>
       <p class="subtitle">
@@ -55,12 +43,11 @@
       </p>
 
       <div class="actions">
-        <button class="btn btn-reject" onclick={reject}>拒绝</button>
-        <button class="btn btn-accept" onclick={accept}>接受</button>
+        <button class="btn btn-reject" disabled={deciding} onclick={() => decide(false)}>拒绝</button>
+        <button class="btn btn-accept" disabled={deciding} onclick={() => decide(true)}>接受</button>
       </div>
     </div>
   </div>
-{/if}
 
 <style>
   .overlay {
